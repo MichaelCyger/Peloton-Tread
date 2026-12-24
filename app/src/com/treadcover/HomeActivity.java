@@ -11,11 +11,13 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.drawable.Drawable;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -42,7 +44,10 @@ import java.util.List;
  * Also makes sure the metrics overlay service is running whenever we land here.
  */
 public final class HomeActivity extends Activity {
-    private static final long SAVER_IDLE_MS = 60_000;
+    /** Five minutes of quiet on Watch: no touch, the belt still, and no show or music playing. */
+    private static final long SAVER_IDLE_MS = 5 * 60_000L;
+    /** How often Watch looks again while it waits, so the wait restarts when the belt or a show stops. */
+    private static final long SAVER_CHECK_MS = 15_000L;
     private static final long SLEEP_HOLD_MS = 500;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -51,11 +56,13 @@ public final class HomeActivity extends Activity {
     private boolean resumed;
     private boolean sleepHeld;
     private static HomeActivity foreground;
+    /** When Watch last saw a touch, came to the front, or found the belt moving or media playing. */
+    private long quietSinceMs;
 
-    private final Runnable startSaver = new Runnable() {
+    private final Runnable idleCheck = new Runnable() {
         @Override
         public void run() {
-            beginSaver(false);
+            checkIdle();
         }
     };
 
@@ -97,6 +104,7 @@ public final class HomeActivity extends Activity {
         resumed = true;
         foreground = this;
         ensureOverlayRunning();
+        CoverService.onWatchFrontChanged();
         // Rebuild so newly installed apps appear without a restart.
         setContentView(buildUi());
         armSaver();
@@ -109,7 +117,8 @@ public final class HomeActivity extends Activity {
         if (foreground == this) {
             foreground = null;
         }
-        handler.removeCallbacks(startSaver);
+        CoverService.onWatchFrontChanged();
+        handler.removeCallbacks(idleCheck);
         handler.removeCallbacks(sleepHold);
         if (screensaver != null) {
             screensaver.stop();
@@ -141,6 +150,11 @@ public final class HomeActivity extends Activity {
         return super.dispatchTouchEvent(ev);
     }
 
+    /** True while Watch is the screen in front. */
+    static boolean isInFront() {
+        return foreground != null;
+    }
+
     /** The belt started moving. Leave Watch up instead of covering it. */
     static void beltStarted() {
         HomeActivity activity = foreground;
@@ -167,7 +181,7 @@ public final class HomeActivity extends Activity {
             armSaver();
             return;
         }
-        handler.removeCallbacks(startSaver);
+        handler.removeCallbacks(idleCheck);
         setWatchChrome(true);
         screensaver.start();
         if (party) {
@@ -233,9 +247,38 @@ public final class HomeActivity extends Activity {
         CoverService.powerController();
     }
 
+    /** Start the five-minute wait over: a touch, Watch coming back, or the belt starting. */
     private void armSaver() {
-        handler.removeCallbacks(startSaver);
-        handler.postDelayed(startSaver, SAVER_IDLE_MS);
+        quietSinceMs = SystemClock.uptimeMillis();
+        handler.removeCallbacks(idleCheck);
+        handler.postDelayed(idleCheck, SAVER_CHECK_MS);
+    }
+
+    /**
+     * Every 15 seconds while Watch is up and the screensaver is not. The belt moving, or any
+     * app playing sound (a show in picture-in-picture, music, a video left playing behind
+     * Watch), restarts the wait. The screensaver comes on five minutes after the last of
+     * those, never while a show is streaming. The sleep button still starts it at once.
+     */
+    private void checkIdle() {
+        if (!resumed || screensaver == null || screensaver.isRunning()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (CoverService.isBeltMoving() || mediaPlaying()) {
+            quietSinceMs = now;
+        } else if (now - quietSinceMs >= SAVER_IDLE_MS) {
+            Log.i("HomeActivity", "screensaver on, quiet " + (now - quietSinceMs) / 1000 + " s");
+            beginSaver(false);
+            return;
+        }
+        handler.postDelayed(idleCheck, SAVER_CHECK_MS);
+    }
+
+    /** True while any app plays media sound, which is how a streaming show looks to Android. */
+    private boolean mediaPlaying() {
+        AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        return audio != null && audio.isMusicActive();
     }
 
     private void ensureOverlayRunning() {
@@ -259,7 +302,9 @@ public final class HomeActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(40), dp(36), dp(40), dp(36));
+        // Title and tiles start 12dp past the quick-button column (22dp to the first tile,
+        // after its 10dp margin), so the column never covers a tile while the belt runs.
+        root.setPadding(dp(CoverService.RAIL_RIGHT_DP + 12), dp(36), dp(40), dp(36));
 
         TextView heading = new TextView(this);
         heading.setText("Watch");

@@ -15,7 +15,11 @@ import android.util.Log;
 /**
  * Client for the Peloton tread controller (affernet ITreadInterface).
  * Reads metrics for the HUD, keeps Tread Lock cleared, and relays physical knob turns
- * into speed and incline changes. stopBelt() is the only other speed write, and it only lowers speed.
+ * into speed and incline changes. The only other speed writes are stopBelt(), which only
+ * lowers speed, and rampToSpeed() for the owner-approved pace presets, which eases toward a
+ * fixed preset only while the belt is already moving and never starts a stopped belt. The
+ * only other incline writes are rampToIncline() for the owner-approved incline presets, under
+ * the same limits, and the wake sync, which writes back the controller's own target.
  * Person-present auto-stop and the hardware safety key stay in the controller firmware.
  */
 public final class TreadController {
@@ -58,6 +62,27 @@ public final class TreadController {
     private static final int STOP_STEP_TENTHS = 5;
     private static final long STOP_STEP_MS = 500L;
 
+    // Pace presets (owner-approved exception, Dec 24 2026). Ease the target toward a preset
+    // at the same rate as the confirmed stop, 0.5 mph every half second, because one big
+    // SET_SPEED jump makes the motor board lurch. Only while the belt is already moving.
+    // A knob turn, the on-screen stop, a physical stop or safety key, Tread Lock, and screen
+    // off all cancel it, and so does the belt slowing on its own while it eases up.
+    private static final int RAMP_STEP_TENTHS = 5;
+    private static final long RAMP_STEP_MS = 500L;
+    /** Measured speed may sag this much (tenths) between steps while easing up, then it gives up. */
+    private static final int RAMP_SAG_TENTHS = 3;
+
+    // Incline presets (owner-approved exception, Dec 24 2026, same limits as the pace presets).
+    // Step the incline target 0.5%, the knob's own step, and only once the deck has come within
+    // one step of the last target. The target then never runs more than a knob click or two
+    // ahead of the deck, so a knob turn mid-ramp takes over from where the deck really is.
+    private static final int INCLINE_RAMP_STEP_TENTHS = 5;
+    private static final long INCLINE_RAMP_TICK_MS = 500L;
+    /** The deck has caught up when it is within this much (tenths of a percent) of the target. */
+    private static final int INCLINE_CATCH_UP_TENTHS = 5;
+    /** Give up, writing nothing more, when the deck stops following for this long. */
+    private static final long INCLINE_STALL_MS = 8_000L;
+
     // Registering our callback with an approved package string as the cookie makes affernet
     // treat an approved "pin lock owner" as present, which cancels its 5s rogue re-lock timer.
     // That is what keeps Tread Lock from re-engaging mid-run after a one-time unlock.
@@ -90,6 +115,21 @@ public final class TreadController {
     private int targetInclineTenths;
     private boolean easingStop;
     private final Runnable easeStop = this::easeOneStep;
+    /** Knob turns arrive on a binder thread; pace ramp steps run on the main thread. */
+    private final Object speedLock = new Object();
+    /** Preset the pace ramp is easing toward, in tenths of a mph, or -1 when idle. */
+    private volatile int rampTargetTenths = -1;
+    private int rampLastSpeedTenths;
+    private long rampLastWriteMs;
+    private final Runnable rampStep = this::rampOneStep;
+    /** Knob turns arrive on a binder thread; incline ramp steps run on the main thread. */
+    private final Object inclineLock = new Object();
+    /** Preset the incline ramp is moving toward, in tenths of a percent, or -1 when idle. */
+    private volatile int inclineRampTargetTenths = -1;
+    private int inclineRampLastDeckTenths;
+    private long inclineRampProgressMs;
+    private long inclineRampLastWriteMs;
+    private final Runnable inclineRampStep = this::inclineRampOneStep;
     private int lastUnlockResult = Integer.MIN_VALUE;
     private String sessionPin;
 
@@ -162,6 +202,10 @@ public final class TreadController {
         handler.removeCallbacks(wakeWatchdog);
         handler.removeCallbacks(easeStop);
         easingStop = false;
+        handler.removeCallbacks(rampStep);
+        rampTargetTenths = -1;
+        handler.removeCallbacks(inclineRampStep);
+        inclineRampTargetTenths = -1;
         try {
             context.unbindService(connection);
         } catch (IllegalArgumentException ignored) {
@@ -414,6 +458,7 @@ public final class TreadController {
      * board answers each one by waking the tablet, which turned the screen back on.
      */
     public void screenOff() {
+        cancelRamp();
         handler.removeCallbacks(wakeAttempt);
         handler.removeCallbacks(wakeWatchdog);
         wakeAttempts = 0;
@@ -467,6 +512,7 @@ public final class TreadController {
             Log.i(TAG, "board lock byte=" + hardwareLock + " software lock=" + softwareLock
                     + (previous == null ? " (first packet)" : locked ? " (locked)" : " (unlocked)"));
             if (locked) {
+                cancelRamp();
                 return;
             }
             if (handler.hasCallbacks(wakeWatchdog)) {
@@ -498,6 +544,13 @@ public final class TreadController {
     }
 
     private void onKnobEvent(int eventCode) {
+        // Any knob turn means the runner is steering; a pace or incline preset stops here.
+        cancelRamp();
+        if (eventCode != EVT_LEFT_KNOB_FORWARD && eventCode != EVT_LEFT_KNOB_BACKWARD
+                && eventCode != EVT_RIGHT_KNOB_FORWARD && eventCode != EVT_RIGHT_KNOB_BACKWARD) {
+            // Not a knob. Logged so the handle's stop button can be recognized; never acted on.
+            Log.i(TAG, "control event " + eventCode + " (not a knob)");
+        }
         if (!beltAwake || tread == null) {
             return;
         }
@@ -528,16 +581,20 @@ public final class TreadController {
     }
 
     private void nudgeSpeed(int deltaTenths) {
-        targetSpeedTenths = clamp(targetSpeedTenths + deltaTenths, 0, maxSpeedTenths);
-        call(SET_SPEED, targetSpeedTenths);
+        synchronized (speedLock) {
+            targetSpeedTenths = clamp(targetSpeedTenths + deltaTenths, 0, maxSpeedTenths);
+            call(SET_SPEED, targetSpeedTenths);
+        }
     }
 
     /**
-     * The tread itself commanded a stop (physical stop button). Remember 0 so a later
-     * sync cannot speed the belt back up. Returns false when this app is already
+     * The tread stopped the belt itself (a step-off, the handle's stop button, the safety
+     * key, or the knob turned down to 0). Remember 0 so a later sync or knob click cannot
+     * speed the belt back up. Writes speed 0 only. Returns false when this app is already
      * easing the belt down from the on-screen stop.
      */
     public boolean takeExternalStop() {
+        cancelRamp();
         if (easingStop || tread == null) {
             return false;
         }
@@ -553,6 +610,7 @@ public final class TreadController {
      * Does not change incline, person-present, or the safety key.
      */
     public void stopBelt() {
+        cancelRamp();
         handler.removeCallbacks(easeStop);
         int current = readInt(GET_CURRENT_SPEED);
         if (current != Integer.MIN_VALUE && current >= 0 && current < targetSpeedTenths) {
@@ -583,9 +641,264 @@ public final class TreadController {
         }
     }
 
+    /**
+     * Owner-approved pace preset: ease the belt toward a fixed speed. Writes nothing and
+     * returns false unless the belt is already moving, the board is unlocked, and no stop
+     * is in progress. Never starts a stopped belt. Clamped to the tread's own maximum.
+     */
+    public boolean rampToSpeed(int tenths) {
+        if (!rampAllowed()) {
+            return false;
+        }
+        int current = readInt(GET_CURRENT_SPEED);
+        int controllerTarget = readInt(GET_TARGET_SPEED);
+        if (current == Integer.MIN_VALUE || current <= 0
+                || controllerTarget == Integer.MIN_VALUE || controllerTarget <= 0) {
+            // Stopped, already being brought to a stop by the tread, or unreadable.
+            return false;
+        }
+        handler.removeCallbacks(rampStep);
+        synchronized (speedLock) {
+            targetSpeedTenths = controllerTarget;
+            rampLastSpeedTenths = current;
+            rampTargetTenths = clamp(tenths, 1, maxSpeedTenths);
+        }
+        Log.i(TAG, "pace preset: easing from " + targetSpeedTenths + " to " + rampTargetTenths);
+        // A new tap mid-ramp still waits out the half second since the last step.
+        long wait = RAMP_STEP_MS - (SystemClock.elapsedRealtime() - rampLastWriteMs);
+        if (wait > 0) {
+            handler.postDelayed(rampStep, wait);
+        } else {
+            rampOneStep();
+        }
+        return true;
+    }
+
+    /**
+     * Drop any pace or incline preset in progress. Writes nothing; the belt and the deck keep
+     * their current targets. Every stop, lock, knob, and screen-off path calls this.
+     */
+    public void cancelRamp() {
+        handler.removeCallbacks(rampStep);
+        if (rampTargetTenths >= 0) {
+            rampTargetTenths = -1;
+            Log.i(TAG, "pace preset cancelled at " + targetSpeedTenths);
+        }
+        handler.removeCallbacks(inclineRampStep);
+        if (inclineRampTargetTenths >= 0) {
+            inclineRampTargetTenths = -1;
+            Log.i(TAG, "incline preset cancelled at " + targetInclineTenths);
+        }
+    }
+
+    /**
+     * Owner-approved incline preset (Dec 24 2026, same limits as the pace presets): move the
+     * deck toward a fixed incline one knob step at a time. Writes nothing and returns false
+     * unless the belt is already moving, the board is unlocked, and no stop is in progress.
+     * Clamped to 0 and the tread's own maximum.
+     */
+    public boolean rampToIncline(int tenths) {
+        if (!rampAllowed()) {
+            return false;
+        }
+        int speed = readInt(GET_CURRENT_SPEED);
+        int speedTarget = readInt(GET_TARGET_SPEED);
+        int deck = readInt(GET_CURRENT_INCLINE);
+        int controllerTarget = readInt(GET_TARGET_INCLINE);
+        if (speed == Integer.MIN_VALUE || speed <= 0
+                || speedTarget == Integer.MIN_VALUE || speedTarget <= 0
+                || deck == Integer.MIN_VALUE
+                || controllerTarget == Integer.MIN_VALUE || controllerTarget < 0) {
+            // Stopped, already being brought to a stop by the tread, or unreadable.
+            return false;
+        }
+        handler.removeCallbacks(inclineRampStep);
+        long now = SystemClock.elapsedRealtime();
+        synchronized (inclineLock) {
+            targetInclineTenths = controllerTarget;
+            inclineRampLastDeckTenths = deck;
+            inclineRampProgressMs = now;
+            inclineRampTargetTenths = clamp(tenths, 0, maxInclineTenths);
+        }
+        Log.i(TAG, "incline preset: from " + targetInclineTenths + " (deck " + deck + ") to "
+                + inclineRampTargetTenths);
+        // A new tap mid-ramp still waits out the half second since the last step.
+        long wait = INCLINE_RAMP_TICK_MS - (now - inclineRampLastWriteMs);
+        if (wait > 0) {
+            handler.postDelayed(inclineRampStep, wait);
+        } else {
+            inclineRampOneStep();
+        }
+        return true;
+    }
+
+    /** The incline the deck is headed for, in tenths of a percent. */
+    public int getTargetInclineTenths() {
+        return targetInclineTenths;
+    }
+
+    /** The incline preset being moved toward, in tenths of a percent, or -1. */
+    public int getInclineRampTargetTenths() {
+        return inclineRampTargetTenths;
+    }
+
+    /**
+     * One incline check, every half second. Before writing, re-reads the belt, the deck, and
+     * the controller's own incline target, and gives up without writing if the belt stopped
+     * or is stopping, if anything other than this ramp changed the incline target, or if the
+     * deck stops following. Writes the next 0.5% step only once the deck has caught up.
+     */
+    private void inclineRampOneStep() {
+        if (inclineRampTargetTenths < 0) {
+            return;
+        }
+        if (!rampAllowed()) {
+            cancelRamp();
+            return;
+        }
+        int speed = readInt(GET_CURRENT_SPEED);
+        int speedTarget = readInt(GET_TARGET_SPEED);
+        int deck = readInt(GET_CURRENT_INCLINE);
+        int controllerTarget = readInt(GET_TARGET_INCLINE);
+        long now = SystemClock.elapsedRealtime();
+        boolean reached;
+        synchronized (inclineLock) {
+            if (inclineRampTargetTenths < 0) {
+                return; // a knob turn cancelled it while this step was waiting
+            }
+            String why = null;
+            if (speed == Integer.MIN_VALUE || speedTarget == Integer.MIN_VALUE
+                    || deck == Integer.MIN_VALUE || controllerTarget == Integer.MIN_VALUE) {
+                why = "tread unreadable";
+            } else if (speed <= 0 || speedTarget <= 0) {
+                // The safety key, person-present, or a stop button. Leave the deck alone.
+                why = "belt stopping";
+            } else if (controllerTarget != targetInclineTenths) {
+                why = "incline target changed outside the ramp";
+                targetInclineTenths = Math.max(0, controllerTarget);
+            } else {
+                int gap = Math.abs(targetInclineTenths - deck);
+                if (gap < Math.abs(targetInclineTenths - inclineRampLastDeckTenths)) {
+                    inclineRampProgressMs = now; // the deck moved toward the target
+                }
+                inclineRampLastDeckTenths = deck;
+                if (gap > INCLINE_CATCH_UP_TENTHS && now - inclineRampProgressMs > INCLINE_STALL_MS) {
+                    why = "deck not following";
+                }
+            }
+            if (why != null) {
+                inclineRampTargetTenths = -1;
+                Log.i(TAG, "incline preset cancelled: " + why + " (deck " + deck + ", target "
+                        + controllerTarget + ", belt " + speed + ")");
+                return;
+            }
+            if (Math.abs(targetInclineTenths - deck) <= INCLINE_CATCH_UP_TENTHS) {
+                int diff = inclineRampTargetTenths - targetInclineTenths;
+                int step = diff > 0
+                        ? Math.min(diff, INCLINE_RAMP_STEP_TENTHS)
+                        : Math.max(diff, -INCLINE_RAMP_STEP_TENTHS);
+                if (step != 0) {
+                    targetInclineTenths = clamp(targetInclineTenths + step, 0, maxInclineTenths);
+                    call(SET_INCLINE, targetInclineTenths);
+                    inclineRampLastWriteMs = now;
+                    inclineRampProgressMs = now;
+                }
+            }
+            reached = targetInclineTenths == inclineRampTargetTenths;
+            if (reached) {
+                inclineRampTargetTenths = -1;
+            }
+        }
+        if (reached) {
+            Log.i(TAG, "incline preset reached " + targetInclineTenths);
+        } else {
+            handler.postDelayed(inclineRampStep, INCLINE_RAMP_TICK_MS);
+        }
+    }
+
+    /** The speed the belt is headed for, in tenths of a mph. */
+    public int getTargetSpeedTenths() {
+        return targetSpeedTenths;
+    }
+
+    /** The pace preset being eased toward, in tenths of a mph, or -1. */
+    public int getRampTargetTenths() {
+        return rampTargetTenths;
+    }
+
+    private boolean rampAllowed() {
+        return tread != null && beltAwake && !easingStop && !Boolean.TRUE.equals(hwLocked);
+    }
+
+    /**
+     * One SET_SPEED step toward the preset. Before writing, re-reads the belt and the
+     * controller's own target, and gives up without writing if the belt stopped or is
+     * stopping, if anything other than this ramp changed the target (physical stop button,
+     * safety key, knob), or if the belt slows while the ramp is easing it up.
+     */
+    private void rampOneStep() {
+        if (rampTargetTenths < 0) {
+            return;
+        }
+        if (!rampAllowed()) {
+            cancelRamp();
+            return;
+        }
+        int current = readInt(GET_CURRENT_SPEED);
+        int controllerTarget = readInt(GET_TARGET_SPEED);
+        boolean reached;
+        synchronized (speedLock) {
+            if (rampTargetTenths < 0) {
+                return; // a knob turn cancelled it while this step was waiting
+            }
+            String why = null;
+            if (current == Integer.MIN_VALUE || controllerTarget == Integer.MIN_VALUE) {
+                why = "speed unreadable";
+            } else if (current <= 0 || controllerTarget <= 0) {
+                // The safety key, person-present, or a stop button. Never restart the belt,
+                // and let the next knob turn start from what the belt is really doing.
+                why = "belt stopping";
+                targetSpeedTenths = Math.max(0, Math.min(current, controllerTarget));
+            } else if (controllerTarget != targetSpeedTenths) {
+                why = "target changed outside the ramp";
+                targetSpeedTenths = controllerTarget;
+            } else if (rampTargetTenths > targetSpeedTenths
+                    && current < rampLastSpeedTenths - RAMP_SAG_TENTHS) {
+                // Something else is slowing the belt. Do not push the target up against it.
+                why = "belt slowing";
+                targetSpeedTenths = Math.min(targetSpeedTenths, current);
+            }
+            if (why != null) {
+                rampTargetTenths = -1;
+                Log.i(TAG, "pace preset cancelled: " + why + " (belt " + current
+                        + ", target " + controllerTarget + ")");
+                return;
+            }
+            rampLastSpeedTenths = current;
+            int diff = rampTargetTenths - targetSpeedTenths;
+            int step = diff > 0 ? Math.min(diff, RAMP_STEP_TENTHS) : Math.max(diff, -RAMP_STEP_TENTHS);
+            targetSpeedTenths = clamp(targetSpeedTenths + step, 0, maxSpeedTenths);
+            if (step != 0) {
+                call(SET_SPEED, targetSpeedTenths);
+                rampLastWriteMs = SystemClock.elapsedRealtime();
+            }
+            reached = targetSpeedTenths == rampTargetTenths;
+            if (reached) {
+                rampTargetTenths = -1;
+            }
+        }
+        if (reached) {
+            Log.i(TAG, "pace preset reached " + targetSpeedTenths);
+        } else {
+            handler.postDelayed(rampStep, RAMP_STEP_MS);
+        }
+    }
+
     private void nudgeIncline(int deltaTenths) {
-        targetInclineTenths = clamp(targetInclineTenths + deltaTenths, 0, maxInclineTenths);
-        call(SET_INCLINE, targetInclineTenths);
+        synchronized (inclineLock) {
+            targetInclineTenths = clamp(targetInclineTenths + deltaTenths, 0, maxInclineTenths);
+            call(SET_INCLINE, targetInclineTenths);
+        }
     }
 
     private static int clamp(int v, int lo, int hi) {
@@ -625,6 +938,7 @@ public final class TreadController {
                 }
                 return;
             }
+            cancelRamp();
             if (loadStoredPin() == null) {
                 return;
             }
