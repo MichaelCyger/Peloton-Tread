@@ -32,6 +32,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /** Full-screen cover drawn over Just Run. It does not take focus, so the belt lock stays put. */
 public final class CoverService extends Service implements TreadController.Listener {
@@ -68,6 +69,23 @@ public final class CoverService extends Service implements TreadController.Liste
     private boolean monitorWasOff;
     private boolean screenReceiverRegistered;
     private boolean summaryShowing;
+    private boolean collapsed;
+    /** Minimized pill sits in the bottom-left corner instead of the bottom-right. Remembered. */
+    private boolean pillLeft;
+    private View pillMoveLeft;
+    private View pillMoveRight;
+    /** Quick buttons: PACE and INCLINE sections that fold like an accordion, one open at a time. */
+    private LinearLayout quickRail;
+    private WindowManager.LayoutParams railParams;
+    private boolean railShown;
+    private final QuickButton[] paceButtons = new QuickButton[PACE_MINUTES.length];
+    private final QuickButton[] inclineButtons = new QuickButton[INCLINE_PERCENT.length];
+    private SectionHeader paceHeader;
+    private SectionHeader inclineHeader;
+    private LinearLayout paceGroup;
+    private LinearLayout inclineGroup;
+    /** The unfolded section: SECTION_NONE, SECTION_PACE, or SECTION_INCLINE. Remembered. */
+    private int openSection = SECTION_PACE;
     private static final String BELT_STATUS = "onepeloton.intent.action.BELT_STATUS";
     private static final String BELT_MOVING_EXTRA = "onepeloton.intent.extra.BELT_MOVING";
 
@@ -91,9 +109,16 @@ public final class CoverService extends Service implements TreadController.Liste
                 Log.i("CoverService", "metrics reset: monitor on");
                 return;
             }
-            if (BELT_STATUS.equals(intent.getAction())
-                    && !intent.getBooleanExtra(BELT_MOVING_EXTRA, true)) {
-                onPhysicalStop();
+            if (BELT_STATUS.equals(intent.getAction())) {
+                boolean moving = intent.getBooleanExtra(BELT_MOVING_EXTRA, true);
+                // Logged so a step-off, the handle stop, and the safety key can be compared.
+                Log.i("CoverService", "belt status moving=" + moving + " " + intent.getExtras());
+                if (!moving) {
+                    if (tread != null) {
+                        tread.cancelRamp();
+                    }
+                    onPhysicalStop();
+                }
             }
         }
     };
@@ -108,6 +133,14 @@ public final class CoverService extends Service implements TreadController.Liste
         CoverService service = active;
         if (service != null && service.tread != null) {
             service.tread.powerOn();
+        }
+    }
+
+    /** Watch came to the front or left it. While the belt is stopped the quick buttons show only on Watch. */
+    public static void onWatchFrontChanged() {
+        CoverService service = active;
+        if (service != null) {
+            service.updateQuickRail();
         }
     }
 
@@ -126,6 +159,12 @@ public final class CoverService extends Service implements TreadController.Liste
         active = this;
         startForeground(NOTIFICATION_ID, notification());
         windows = (WindowManager) getSystemService(WINDOW_SERVICE);
+        pillLeft = getSharedPreferences(TRAY_PREFS, MODE_PRIVATE).getBoolean(PREF_PILL_LEFT, false);
+        openSection = getSharedPreferences(TRAY_PREFS, MODE_PRIVATE)
+                .getInt(PREF_OPEN_SECTION, SECTION_PACE);
+        if (openSection < SECTION_NONE || openSection > SECTION_INCLINE) {
+            openSection = SECTION_PACE;
+        }
         showCover();
         tread = new TreadController(this, this);
         tread.start();
@@ -156,6 +195,10 @@ public final class CoverService extends Service implements TreadController.Liste
         }
         dismissPinPad();
         dismissModal();
+        if (quickRail != null) {
+            windows.removeView(quickRail);
+            quickRail = null;
+        }
         if (overlay != null) {
             windows.removeView(overlay);
             overlay = null;
@@ -201,16 +244,46 @@ public final class CoverService extends Service implements TreadController.Liste
             beltMoving = moving;
             if (moving) {
                 HomeActivity.beltStarted();
+            } else if (tread != null) {
+                tread.cancelRamp();
             }
         }
         boolean clockRunning = elapsed != null && elapsed.length() > 0
                 && (tread == null || !tread.isMetricsPaused());
         boolean paused = tread != null && tread.isMetricsPaused();
         setWorkoutControls(clockRunning || paused);
+        updateQuickRail();
     }
 
     private static final int BAR_BG = Color.argb(236, 9, 11, 15);
     private static final int ACCENT = Color.rgb(96, 205, 170);
+    private static final int ON_ACCENT = Color.rgb(8, 14, 12);
+    private static final int LABEL = Color.rgb(150, 158, 168);
+    private static final int HAIRLINE = Color.argb(38, 255, 255, 255);
+    private static final int RAISED = Color.rgb(30, 35, 44);
+
+    /**
+     * Tray size against the first design. 0.8 takes a fifth off the bar's height, and off
+     * every number, label, gap, and button in it, so the bar clears the last subtitle line
+     * in Netflix. Pop-up dialogs are not part of the tray and keep their size.
+     */
+    private static final float TRAY_SCALE = 0.8f;
+    /** Pace quick buttons in minutes per mile, fastest at the top. */
+    private static final int[] PACE_MINUTES = {6, 7, 8, 9, 10, 11};
+    /** Incline quick buttons in percent, steepest at the top (owner's choice, Dec 24 2026). */
+    private static final int[] INCLINE_PERCENT = {10, 8, 6, 4, 2, 0};
+    /** The quick-button column: 12dp from the left edge, 8dp of panel either side of 80dp buttons. */
+    private static final int RAIL_LEFT_DP = 12;
+    private static final int RAIL_PAD_DP = 8;
+    private static final int QUICK_BUTTON_DP = 80;
+    /** Right edge of the quick-button column, in dp from the left of the screen. Watch starts its tiles past it. */
+    static final int RAIL_RIGHT_DP = RAIL_LEFT_DP + RAIL_PAD_DP + QUICK_BUTTON_DP + RAIL_PAD_DP;
+    private static final int SECTION_NONE = 0;
+    private static final int SECTION_PACE = 1;
+    private static final int SECTION_INCLINE = 2;
+    private static final String TRAY_PREFS = "tray";
+    private static final String PREF_PILL_LEFT = "pill_left";
+    private static final String PREF_OPEN_SECTION = "quick_open";
 
     private void showCover() {
         FrameLayout root = new FrameLayout(this);
@@ -227,25 +300,25 @@ public final class CoverService extends Service implements TreadController.Liste
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(28), dp(12), dp(16), dp(12));
+        row.setPadding(tdp(28), tdp(12), tdp(16), tdp(12));
 
-        inclineView = metric("0.0%", 30);
+        inclineView = metric("0.0%", tsp(30));
         row.addView(metricColumn("INCLINE", inclineView), weight(1f));
 
         row.addView(divider());
-        paceView = metric("—", 30);
+        paceView = metric("—", tsp(30));
         row.addView(metricColumn("PACE", paceView), weight(1f));
 
         row.addView(divider());
-        timeView = metric("0:00", 30);
+        timeView = metric("0:00", tsp(30));
         row.addView(metricColumn("TIME", timeView), weight(1f));
 
         row.addView(divider());
-        distanceView = metric("0.00", 30);
+        distanceView = metric("0.00", tsp(30));
         row.addView(metricColumn("MILES", distanceView), weight(1f));
 
         row.addView(divider());
-        speedView = metric("0.0", 30);
+        speedView = metric("0.0", tsp(30));
         row.addView(metricColumn("MPH", speedView), weight(1f));
 
         pauseIcon = new PauseGlyph(this);
@@ -262,16 +335,33 @@ public final class CoverService extends Service implements TreadController.Liste
         root.addView(bar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
+        // Minimized pill: miles (tap to open the bar), plus an arrow on its inner edge that
+        // sends it to the other bottom corner. Only the arrow toward the open side shows.
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setBaselineAligned(false);
         pill.setBackgroundColor(BAR_BG);
-        pill.setPadding(dp(18), dp(10), dp(18), dp(10));
-        pillMiles = metric("0.00", 24);
-        pill.addView(pillMiles);
+        pill.setMinimumHeight(dp(48));
+        pillMoveLeft = pillMoveZone(true);
+        pill.addView(pillMoveLeft, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout pillBody = new LinearLayout(this);
+        pillBody.setOrientation(LinearLayout.HORIZONTAL);
+        pillBody.setGravity(Gravity.CENTER_VERTICAL);
+        pillBody.setPadding(tdp(18), tdp(10), tdp(18), tdp(10));
+        pillMiles = metric("0.00", tsp(24));
+        pillBody.addView(pillMiles);
         TextView pillUnit = label("  MILES   \u25B2");
-        pill.addView(pillUnit);
-        pill.setOnClickListener(v -> setCollapsed(false));
+        pillUnit.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(12));
+        pillBody.addView(pillUnit);
+        pillBody.setContentDescription("Show the stats bar");
+        pillBody.setOnClickListener(v -> setCollapsed(false));
+        pill.addView(pillBody, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
+        pillMoveRight = pillMoveZone(false);
+        pill.addView(pillMoveRight, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
         pill.setVisibility(View.GONE);
         collapsedPill = pill;
         FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(
@@ -295,6 +385,9 @@ public final class CoverService extends Service implements TreadController.Liste
         windows.addView(root, params);
         overlay = root;
         overlayParams = params;
+        applyPillSide();
+        // Added after the bar and before any dialog, so dialogs always cover it.
+        buildQuickRail(type);
         applyMetricsHidden();
     }
 
@@ -309,6 +402,307 @@ public final class CoverService extends Service implements TreadController.Liste
         if (pinPad != null) {
             pinPad.setVisibility(vis);
         }
+        updateQuickRail();
+    }
+
+    /** Arrow zone on one edge of the minimized pill. Tapping it moves the pill across. */
+    private LinearLayout pillMoveZone(boolean onLeftEdge) {
+        LinearLayout zone = new LinearLayout(this);
+        zone.setOrientation(LinearLayout.HORIZONTAL);
+        zone.setGravity(Gravity.CENTER_VERTICAL);
+        zone.setBaselineAligned(false);
+        TextView arrow = new TextView(this);
+        // U+FE0E keeps the triangle a text glyph, never an emoji.
+        arrow.setText(onLeftEdge ? "\u25C0\uFE0E" : "\u25B6\uFE0E");
+        // Same tone as the minimize chevron, and large enough to find at a glance mid-run.
+        arrow.setTextColor(Color.rgb(170, 178, 188));
+        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(20));
+        arrow.setGravity(Gravity.CENTER);
+        arrow.setMinWidth(dp(48));
+        LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT);
+        View rule = new View(this);
+        rule.setBackgroundColor(HAIRLINE);
+        LinearLayout.LayoutParams ruleLp = new LinearLayout.LayoutParams(dp(1), tdp(28));
+        if (onLeftEdge) {
+            zone.addView(arrow, arrowLp);
+            zone.addView(rule, ruleLp);
+        } else {
+            zone.addView(rule, ruleLp);
+            zone.addView(arrow, arrowLp);
+        }
+        zone.setContentDescription(onLeftEdge
+                ? "Move the stats pill to the left corner"
+                : "Move the stats pill to the right corner");
+        zone.setOnClickListener(v -> togglePillSide());
+        zone.setOnTouchListener(PRESS_FEEDBACK);
+        return zone;
+    }
+
+    /** Dim while a finger is down, like the pause and stop buttons. Leaves the click to the view. */
+    private static final View.OnTouchListener PRESS_FEEDBACK = (v, event) -> {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            v.setAlpha(0.6f);
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            v.setAlpha(1f);
+        }
+        return false;
+    };
+
+    private void togglePillSide() {
+        pillLeft = !pillLeft;
+        getSharedPreferences(TRAY_PREFS, MODE_PRIVATE).edit()
+                .putBoolean(PREF_PILL_LEFT, pillLeft).apply();
+        collapsedPill.animate().cancel();
+        collapsedPill.animate().alpha(0f).setDuration(90).withEndAction(() -> {
+            applyPillSide();
+            collapsedPill.animate().alpha(1f).setDuration(140).start();
+        }).start();
+    }
+
+    /** Arrow on the inner edge, pill in its corner, and the window follows while minimized. */
+    private void applyPillSide() {
+        int side = pillLeft ? Gravity.START : Gravity.END;
+        pillMoveLeft.setVisibility(pillLeft ? View.GONE : View.VISIBLE);
+        pillMoveRight.setVisibility(pillLeft ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) collapsedPill.getLayoutParams();
+        lp.gravity = Gravity.BOTTOM | side;
+        collapsedPill.setLayoutParams(lp);
+        if (collapsed && overlay != null) {
+            overlayParams.gravity = Gravity.BOTTOM | side;
+            windows.updateViewLayout(overlay, overlayParams);
+        }
+    }
+
+    /**
+     * Quick buttons: a column on the left, just above the bar, in a window of its own so the
+     * rest of the screen keeps its taps. PACE and INCLINE fold like an accordion: a tap on a
+     * heading opens that section and folds the other, and a tap on the open heading folds it.
+     * Shown only while the bar is open and the belt is moving. A pace tap eases the belt to
+     * that pace (TreadController.rampToSpeed); an incline tap moves the deck there one knob
+     * step at a time (TreadController.rampToIncline).
+     */
+    private void buildQuickRail(int type) {
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setGravity(Gravity.CENTER_HORIZONTAL);
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(BAR_BG);
+        panel.setCornerRadius(dp(16));
+        rail.setBackground(panel);
+        rail.setPadding(dp(RAIL_PAD_DP), dp(4), dp(RAIL_PAD_DP), dp(4));
+
+        for (int i = 0; i < PACE_MINUTES.length; i++) {
+            paceButtons[i] = paceButton(PACE_MINUTES[i]);
+        }
+        for (int i = 0; i < INCLINE_PERCENT.length; i++) {
+            inclineButtons[i] = inclineButton(INCLINE_PERCENT[i]);
+        }
+        paceHeader = new SectionHeader("PACE", "Pace", SECTION_PACE);
+        paceGroup = quickGroup(paceButtons);
+        inclineHeader = new SectionHeader("INCLINE", "Incline", SECTION_INCLINE);
+        inclineGroup = quickGroup(inclineButtons);
+
+        rail.addView(paceHeader, new LinearLayout.LayoutParams(dp(QUICK_BUTTON_DP), dp(48)));
+        rail.addView(paceGroup);
+        View rule = new View(this);
+        rule.setBackgroundColor(HAIRLINE);
+        rail.addView(rule, new LinearLayout.LayoutParams(dp(64), dp(1)));
+        rail.addView(inclineHeader, new LinearLayout.LayoutParams(dp(QUICK_BUTTON_DP), dp(48)));
+        rail.addView(inclineGroup);
+        applyOpenSection(false);
+        rail.setVisibility(View.GONE);
+
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.BOTTOM | Gravity.START;
+        params.x = dp(RAIL_LEFT_DP);
+        params.y = tdp(84) + dp(10);
+        windows.addView(rail, params);
+        quickRail = rail;
+        railParams = params;
+
+        // Sit 10dp above the open bar, whatever height it lays out at.
+        expandedBar.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, or, ob) -> {
+            int y = (bottom - top) + dp(10);
+            if (bottom - top > 0 && railParams.y != y) {
+                railParams.y = y;
+                handler.post(() -> {
+                    if (quickRail != null) {
+                        windows.updateViewLayout(quickRail, railParams);
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Show the rail while the bar is open, the board is unlocked, the screensaver is off, and
+     * no summary is up. While the belt is stopped it shows only on Watch, so it never sits on
+     * a show's controls or a keyboard, and its buttons are greyed: a tap only reminds the
+     * runner to start with the speed knob. A screen tap never starts the belt (AGENTS.md).
+     */
+    private void updateQuickRail() {
+        if (quickRail == null) {
+            return;
+        }
+        boolean show = !collapsed && !metricsHidden && !summaryShowing
+                && tread != null && tread.isUnlocked()
+                && (beltMoving || HomeActivity.isInFront());
+        if (show) {
+            refreshQuickButtons();
+        }
+        if (show == railShown) {
+            return;
+        }
+        railShown = show;
+        quickRail.animate().cancel();
+        if (show) {
+            quickRail.setAlpha(0f);
+            quickRail.setVisibility(View.VISIBLE);
+            quickRail.animate().alpha(1f).setDuration(160).start();
+        } else {
+            quickRail.animate().alpha(0f).setDuration(120).withEndAction(() -> {
+                if (!railShown && quickRail != null) {
+                    quickRail.setVisibility(View.GONE);
+                }
+            }).start();
+        }
+    }
+
+    /** Six buttons stacked with a 6dp gap. Folding a section hides its group. */
+    private LinearLayout quickGroup(QuickButton[] buttons) {
+        LinearLayout group = new LinearLayout(this);
+        group.setOrientation(LinearLayout.VERTICAL);
+        group.setPadding(0, 0, 0, dp(8));
+        for (int i = 0; i < buttons.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(QUICK_BUTTON_DP), dp(48));
+            if (i > 0) {
+                lp.topMargin = dp(6);
+            }
+            group.addView(buttons[i], lp);
+        }
+        return group;
+    }
+
+    private QuickButton paceButton(int minutes) {
+        int tenths = Math.round(600f / minutes);
+        String speed = String.format("%.1f", tenths / 10.0);
+        return new QuickButton(false, tenths, minutes + ":00", speed + " MPH",
+                "Set pace " + minutes + " minutes per mile, " + speed + " miles per hour");
+    }
+
+    private QuickButton inclineButton(int percent) {
+        return new QuickButton(true, percent * 10, percent + "%", null,
+                "Set incline " + percent + " percent");
+    }
+
+    /** Accordion: open the tapped section and fold the other, or fold it if it was open. */
+    private void onSectionPressed(int section) {
+        if (!railShown) {
+            return;
+        }
+        openSection = openSection == section ? SECTION_NONE : section;
+        getSharedPreferences(TRAY_PREFS, MODE_PRIVATE).edit()
+                .putInt(PREF_OPEN_SECTION, openSection).apply();
+        applyOpenSection(true);
+        refreshQuickButtons();
+    }
+
+    /** Folding only hides buttons. A preset already under way keeps going. */
+    private void applyOpenSection(boolean animate) {
+        paceHeader.setOpen(openSection == SECTION_PACE);
+        inclineHeader.setOpen(openSection == SECTION_INCLINE);
+        showGroup(paceGroup, openSection == SECTION_PACE, animate);
+        showGroup(inclineGroup, openSection == SECTION_INCLINE, animate);
+    }
+
+    private static void showGroup(View group, boolean show, boolean animate) {
+        group.animate().cancel();
+        if (!show) {
+            group.setVisibility(View.GONE);
+            return;
+        }
+        boolean appearing = group.getVisibility() != View.VISIBLE;
+        group.setVisibility(View.VISIBLE);
+        if (animate && appearing) {
+            group.setAlpha(0f);
+            group.animate().alpha(1f).setDuration(150).start();
+        } else {
+            group.setAlpha(1f);
+        }
+    }
+
+    /**
+     * Outlined while the belt or deck is being moved toward a preset; filled once the target
+     * is that preset, including a value reached with the knob. A folded heading turns teal
+     * while its preset is still under way.
+     */
+    private void refreshQuickButtons() {
+        if (tread == null || paceHeader == null) {
+            return;
+        }
+        int paceEasing = tread.getRampTargetTenths();
+        int inclineEasing = tread.getInclineRampTargetTenths();
+        markButtons(paceButtons, paceEasing, tread.getTargetSpeedTenths(), beltMoving);
+        markButtons(inclineButtons, inclineEasing, tread.getTargetInclineTenths(), beltMoving);
+        paceHeader.setBusy(paceEasing >= 0);
+        inclineHeader.setBusy(inclineEasing >= 0);
+    }
+
+    private static void markButtons(QuickButton[] buttons, int easingTo, int target, boolean live) {
+        for (QuickButton button : buttons) {
+            if (button == null) {
+                continue;
+            }
+            button.setLive(live);
+            if (easingTo >= 0) {
+                button.setState(button.tenths == easingTo ? QuickButton.EASING : QuickButton.IDLE);
+            } else {
+                button.setState(button.tenths == target ? QuickButton.ACTIVE : QuickButton.IDLE);
+            }
+        }
+    }
+
+    private void onQuickPressed(QuickButton button) {
+        if (!railShown || tread == null || modalScrim != null || summaryShowing) {
+            return;
+        }
+        if (!beltMoving) {
+            // Greyed: presets only work on a belt that is already moving.
+            showRailHint("Start the belt with the speed knob, then tap "
+                    + (button.incline ? "an incline." : "a pace."));
+            return;
+        }
+        boolean started = button.incline
+                ? tread.rampToIncline(button.tenths)
+                : tread.rampToSpeed(button.tenths);
+        if (started) {
+            refreshQuickButtons();
+        } else {
+            Log.i("CoverService", (button.incline ? "incline" : "pace")
+                    + " preset refused: belt not moving, locked, or stopping");
+        }
+    }
+
+    private Toast railHint;
+
+    /** A short note beside the quick buttons. */
+    private void showRailHint(String text) {
+        if (railHint != null) {
+            railHint.cancel();
+        }
+        railHint = Toast.makeText(this, text, Toast.LENGTH_SHORT);
+        railHint.setGravity(Gravity.START | Gravity.CENTER_VERTICAL, dp(RAIL_RIGHT_DP + 16), 0);
+        railHint.show();
     }
 
     private LinearLayout.LayoutParams weight(float w) {
@@ -317,9 +711,9 @@ public final class CoverService extends Service implements TreadController.Liste
 
     private View divider() {
         View line = new View(this);
-        line.setBackgroundColor(Color.argb(38, 255, 255, 255));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(40));
-        lp.setMargins(dp(4), 0, dp(4), 0);
+        line.setBackgroundColor(HAIRLINE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), tdp(40));
+        lp.setMargins(tdp(4), 0, tdp(4), 0);
         line.setLayoutParams(lp);
         return line;
     }
@@ -329,7 +723,7 @@ public final class CoverService extends Service implements TreadController.Liste
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView lbl = label(title);
-        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(12));
         col.addView(lbl);
         col.addView(value);
         return col;
@@ -341,28 +735,33 @@ public final class CoverService extends Service implements TreadController.Liste
         button.setText(text);
         button.setAllCaps(false);
         button.setTextColor(Color.rgb(170, 178, 188));
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, chevron ? 16 : 13);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(chevron ? 16 : 13));
         button.setLetterSpacing(chevron ? 0f : 0.1f);
         button.setBackgroundColor(Color.TRANSPARENT);
-        button.setMinWidth(dp(chevron ? 44 : 64));
-        button.setMinHeight(dp(56));
-        button.setPadding(dp(8), 0, dp(8), 0);
+        // The glyph shrinks with the tray; the tap target stays at least 48dp wide.
+        button.setMinWidth(Math.max(dp(48), tdp(chevron ? 44 : 64)));
+        button.setMinHeight(tdp(56));
+        button.setPadding(tdp(8), 0, tdp(8), 0);
         button.setOnClickListener(listener);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dp(2), 0, dp(2), 0);
+        lp.setMargins(tdp(2), 0, tdp(2), 0);
         button.setLayoutParams(lp);
         return button;
     }
 
     private void setCollapsed(boolean collapsed) {
+        this.collapsed = collapsed;
         expandedBar.setVisibility(collapsed ? View.GONE : View.VISIBLE);
         collapsedPill.setVisibility(collapsed ? View.VISIBLE : View.GONE);
         overlayParams.width = collapsed
                 ? WindowManager.LayoutParams.WRAP_CONTENT
                 : WindowManager.LayoutParams.MATCH_PARENT;
-        overlayParams.gravity = collapsed ? (Gravity.BOTTOM | Gravity.END) : Gravity.BOTTOM;
+        overlayParams.gravity = collapsed
+                ? (Gravity.BOTTOM | (pillLeft ? Gravity.START : Gravity.END))
+                : Gravity.BOTTOM;
         windows.updateViewLayout(overlay, overlayParams);
+        updateQuickRail();
     }
 
     /** Filled, rounded control so pause and stop read as buttons, not labels. */
@@ -370,10 +769,10 @@ public final class CoverService extends Service implements TreadController.Liste
         FrameLayout button = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.rgb(48, 56, 68));
-        bg.setCornerRadius(dp(14));
+        bg.setCornerRadius(tdp(14));
         button.setBackground(bg);
         button.setElevation(dp(3));
-        button.addView(icon, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        button.addView(icon, new FrameLayout.LayoutParams(tdp(24), tdp(24), Gravity.CENTER));
         button.setOnClickListener(listener);
         button.setOnTouchListener((v, event) -> {
             if (!v.isEnabled()) {
@@ -387,9 +786,9 @@ public final class CoverService extends Service implements TreadController.Liste
             }
             return false;
         });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(58), dp(58));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(tdp(58), tdp(58));
         lp.gravity = Gravity.CENTER_VERTICAL;
-        lp.setMargins(dp(8), 0, 0, 0);
+        lp.setMargins(tdp(8), 0, 0, 0);
         button.setLayoutParams(lp);
         return button;
     }
@@ -563,21 +962,20 @@ public final class CoverService extends Service implements TreadController.Liste
     }
 
     /**
-     * Physical stop on the tread. The controller already brings the belt to 0; freeze the
-     * timer and open the summary. Ignored when this app is the one slowing the belt.
+     * The tread stopped the belt itself: a step-off (person-present), the handle's stop
+     * button, the safety key, or the speed knob turned down to 0. The controller already
+     * brought the belt to 0. takeExternalStop() forgets the old speed target, so the next knob
+     * click starts from 0, never from the speed before the stop.
+     *
+     * The workout keeps going: time and miles carry on until the on-screen stop. The
+     * broadcast does not say which of those stops it was, and a step-off must not end the
+     * workout (owner, Dec 24 2026). Ignored when this app is the one slowing the belt.
      */
     private void onPhysicalStop() {
         if (summaryShowing || !workoutControlsOn || tread == null || !tread.takeExternalStop()) {
             return;
         }
-        String incline = inclineView.getText().toString();
-        String mph = speedView.getText().toString();
-        String pace = paceView.getText().toString();
-        String time = timeView.getText().toString();
-        String miles = distanceView.getText().toString();
-        tread.pauseMetrics();
-        Log.i("CoverService", "physical stop: workout summary");
-        showSummary(incline, mph, pace, time, miles);
+        Log.i("CoverService", "belt stopped by the tread: workout continues");
     }
 
     private void showSummary(String incline, String mph, String pace, String time, String miles) {
@@ -639,6 +1037,7 @@ public final class CoverService extends Service implements TreadController.Liste
         scrim.addView(card, cardParams());
         summaryShowing = true;
         presentModal(scrim);
+        updateQuickRail();
     }
 
     private LinearLayout summaryFigure(String value, String title, int sp) {
@@ -672,6 +1071,7 @@ public final class CoverService extends Service implements TreadController.Liste
         setPausedAppearance(false);
         setWorkoutControls(false);
         dismissModal();
+        updateQuickRail();
     }
 
     private LinearLayout modalScrim() {
@@ -902,7 +1302,7 @@ public final class CoverService extends Service implements TreadController.Liste
         return view;
     }
 
-    private TextView metric(String text, int sp) {
+    private TextView metric(String text, float sp) {
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextColor(Color.WHITE);
@@ -915,6 +1315,176 @@ public final class CoverService extends Service implements TreadController.Liste
     private int dp(int value) {
         return (int) TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
+    }
+
+    private int dp(float value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    /** A tray dimension: dp at TRAY_SCALE. */
+    private int tdp(float value) {
+        return dp(value * TRAY_SCALE);
+    }
+
+    /** A tray text size: sp at TRAY_SCALE. */
+    private float tsp(float sp) {
+        return sp * TRAY_SCALE;
+    }
+
+    /** One quick button: the preset on top and, for pace, the belt speed it maps to underneath. */
+    private final class QuickButton extends LinearLayout {
+        static final int IDLE = 0;
+        static final int EASING = 1;
+        static final int ACTIVE = 2;
+
+        /** True for an incline preset, false for a pace preset. */
+        final boolean incline;
+        /** Belt speed in tenths of a mph (6:00 is 10.0), or incline in tenths of a percent. */
+        final int tenths;
+        private final String spoken;
+        private final TextView main;
+        private final TextView sub;
+        private final GradientDrawable bg = new GradientDrawable();
+        private int state = -1;
+        private boolean live = true;
+
+        QuickButton(boolean incline, int tenths, String mainText, String subText, String spoken) {
+            super(CoverService.this);
+            this.incline = incline;
+            this.tenths = tenths;
+            this.spoken = spoken;
+            setOrientation(VERTICAL);
+            setGravity(Gravity.CENTER);
+            bg.setCornerRadius(dp(12));
+            setBackground(bg);
+
+            main = new TextView(CoverService.this);
+            main.setText(mainText);
+            main.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            main.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            main.setIncludeFontPadding(false);
+            main.setGravity(Gravity.CENTER_HORIZONTAL);
+            addView(main);
+
+            if (subText != null) {
+                sub = label(subText);
+                sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(12));
+                sub.setIncludeFontPadding(false);
+                sub.setPadding(0, dp(3), 0, 0);
+                addView(sub);
+            } else {
+                sub = null;
+            }
+
+            setContentDescription(spoken);
+            setOnClickListener(v -> onQuickPressed(this));
+            setOnTouchListener(PRESS_FEEDBACK);
+            setState(IDLE);
+        }
+
+        void setState(int next) {
+            if (next == state) {
+                return;
+            }
+            state = next;
+            int subColor = LABEL;
+            if (next == ACTIVE) {
+                bg.setColor(ACCENT);
+                bg.setStroke(0, Color.TRANSPARENT);
+                main.setTextColor(ON_ACCENT);
+                subColor = Color.argb(190, 8, 14, 12);
+            } else if (next == EASING) {
+                bg.setColor(RAISED);
+                bg.setStroke(dp(2), ACCENT);
+                main.setTextColor(ACCENT);
+            } else {
+                bg.setColor(RAISED);
+                bg.setStroke(0, Color.TRANSPARENT);
+                main.setTextColor(Color.WHITE);
+            }
+            if (sub != null) {
+                sub.setTextColor(subColor);
+            }
+        }
+
+        /**
+         * Greyed while the belt is stopped. Dims the text and fill, not the view itself,
+         * because the press feedback sets the view's alpha.
+         */
+        void setLive(boolean next) {
+            if (next == live) {
+                return;
+            }
+            live = next;
+            float alpha = next ? 1f : 0.38f;
+            main.setAlpha(alpha);
+            if (sub != null) {
+                sub.setAlpha(alpha);
+            }
+            bg.setAlpha(Math.round(255 * alpha));
+            setContentDescription(next ? spoken : spoken + ". Works once the belt is moving.");
+        }
+    }
+
+    /**
+     * A fold heading: the section name and a chevron that points the way the section will
+     * move, down to open and up to fold. Teal while that section's preset is under way.
+     */
+    private final class SectionHeader extends LinearLayout {
+        private final String spoken;
+        private final TextView title;
+        private final TextView chevron;
+        private boolean open;
+        private boolean busy;
+
+        SectionHeader(String name, String spoken, int section) {
+            super(CoverService.this);
+            this.spoken = spoken;
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER);
+
+            title = label(name);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(14));
+            title.setLetterSpacing(0.12f);
+            title.setIncludeFontPadding(false);
+            addView(title);
+
+            chevron = new TextView(CoverService.this);
+            // Full-size triangles, like the bar's own minimize chevron, so they read mid-run.
+            chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp(12));
+            chevron.setIncludeFontPadding(false);
+            chevron.setPadding(dp(6), 0, 0, 0);
+            addView(chevron);
+
+            setOnClickListener(v -> onSectionPressed(section));
+            setOnTouchListener(PRESS_FEEDBACK);
+            apply();
+        }
+
+        void setOpen(boolean next) {
+            if (next != open) {
+                open = next;
+                apply();
+            }
+        }
+
+        void setBusy(boolean next) {
+            if (next != busy) {
+                busy = next;
+                apply();
+            }
+        }
+
+        private void apply() {
+            // U+FE0E keeps the triangles text glyphs, never emoji.
+            chevron.setText(open ? "\u25B2\uFE0E" : "\u25BC\uFE0E");
+            int color = busy ? ACCENT : (open ? Color.WHITE : LABEL);
+            title.setTextColor(color);
+            chevron.setTextColor(color);
+            setContentDescription(spoken + " quick buttons, "
+                    + (open ? "open. Tap to fold." : "folded. Tap to open."));
+        }
     }
 
     private Notification notification() {
